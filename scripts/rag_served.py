@@ -451,6 +451,16 @@ def main() -> int:
     p.add_argument("--acs-exemplar", action="store_true",
                    help="one-shot exemplar for ACS answers (EXPERIMENTAL: "
                         "measured 51.7->45%%, kept for tuning experiments)")
+    p.add_argument("--retries", type=int, default=3,
+                   help="gate-failure retries, each fed the specific "
+                        "failing quote (measured: ACS validated accuracy "
+                        "51.7->64-67%%, gold 17 refusals; ~35%% of shipped "
+                        "answers arrive via retry, at near-zero cost)")
+    p.add_argument("--gen-temperature", type=float, default=0.0,
+                   help="sampling temperature for the answer draft; 0.0 "
+                        "reduces inventive paraphrase-in-quotes (measured "
+                        "alongside --retries 3; HyDE drafts keep their own "
+                        "perspective temperatures)")
     p.add_argument("--bm25-weight", type=float, default=0.7,
                    help="RRF weight for the lexical channel; only applied "
                         "when hyde is off (windowed+hyde dense superseded "
@@ -588,25 +598,34 @@ def main() -> int:
             msgs += [{"role": "user", "content": ACS_EXEMPLAR["question"]},
                      {"role": "assistant", "content": ACS_EXEMPLAR["answer"]}]
         msgs.append({"role": "user", "content": user})
-        ans = ask(client, args.model, msgs)
+        ans = ask(client, args.model, msgs, temperature=args.gen_temperature)
         ok, why = verifier.verify(ans, retrieved_texts + extra_allowed)
         n_retries = 0
         rejected_answer = None
         if not ok:
-            n_retries = 1
             feedback = (_FABR_MSG + f"\n\nVerification said: {why}\n"
                         "If your quote is verbatim in a section you did not "
                         "cite, cite that section explicitly and reuse the "
                         "quote; otherwise quote the provided excerpts exactly.")
-            msgs += [{"role": "assistant", "content": ans},
-                     {"role": "user", "content": feedback}]
-            ans2 = ask(client, args.model, msgs)
-            ok2, why2 = verifier.verify(ans2, retrieved_texts + extra_allowed)
-            if ok2:
-                ans, ok, why = ans2, True, "ok (after retry)"
-            else:
-                rejected_answer = ans2
-                ans, ok, why = _REFUSE, False, f"rejected: {why2}"
+            for _ in range(args.retries):
+                msgs += [{"role": "assistant", "content": ans},
+                         {"role": "user", "content": feedback}]
+                n_retries += 1
+                ans = ask(client, args.model, msgs,
+                          temperature=args.gen_temperature)
+                ok, why = verifier.verify(ans, retrieved_texts + extra_allowed)
+                if ok:
+                    why = f"ok (after {n_retries} retries)"
+                    break
+                feedback = (_FABR_MSG + f"\n\nVerification said: {why}\n"
+                            "If your quote is verbatim in a section you did "
+                            "not cite, cite that section explicitly and "
+                            "reuse the quote; otherwise quote the provided "
+                            "excerpts exactly.")
+            if not ok:
+                rejected_answer = ans
+                ans = _REFUSE
+                why = f"rejected: {why}"
         # retrieval diagnostic + gold scoring
         if "gold_sections" in it:
             want = [g["section_id"] for g in it["gold_sections"]]

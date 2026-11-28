@@ -150,6 +150,24 @@ Gate lessons from the link-walk iterations (each measured, not assumed):
 Remaining refusal cause (56): model paraphrases explanatory handbook prose
 inside quotation marks -- gate correctly rejects what it cannot verify.
 
+Coverage push (multi-retry + greedy drafting), two independent samples:
+
+| measure | retries=1, temp 0.2 | **retries=3, temp 0.0 (now default)** |
+|---|---|---|
+| validated accuracy | 51.7% | **64.2% / 66.7%** |
+| shipped answers | 64 | 78 / 80 |
+| precision on shipped | 96.9% | **98.7% / 100%** |
+| refusals | 56 | 42 / 40 |
+
+~35% of shipped answers now arrive via retry (each retry is fed the
+specific failing quote); first-pass failures on ACS handbook prose are
+63%, and greedy drafting + 3 feedback retries convert most of the
+recoverable ones. FAR/AIM gold set under the same defaults: validated
+accuracy 78.3%, shipped 103 at 91.3% precision, 17 refusals (best yet)
+-- no regression, so 3/0.0 became the global defaults. The residual
+~33% refusals are paraphrase-in-quotes the model keeps re-attempting;
+they are refusals to ship unverifiable wording, never fabrications.
+
 How it got here, per change:
 1. **Sliding-window embeddings** (600-char windows / 400 stride, title
    repeated, max-pooled per doc; cache work/rag_corpus_winemb_*.npz). The
