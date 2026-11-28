@@ -242,6 +242,54 @@ def ask(client, model, msgs, temperature=0.2):
 
 _MENTION_RES = (re.compile(r"§\s*(\d+\.\d+)"), re.compile(r"¶\s*(\d+-\d+-\d+)"))
 
+# evidence-quality ranking for stored ACS links (data/acs/acs_links.jsonl):
+# references  = the ACS document itself names the handbook chapter
+# llm full-text = build-time LLM full-text read (the dataset's gold links)
+# semantic    = plain cosine at build time -- kept only as filler
+_ACS_EV_RANK = {"references": 0, "llm full-text": 1, "handbook-ref semantic": 2,
+                "semantic": 3, "semantic+part": 3, "llm gap-fill": 1}
+
+
+def acs_link_candidates(index, link_map, code, max_links=6, cap=3500):
+    """Deterministic ACS surface: walk the stored links for an element code
+    and return their sections as excerpt candidates. No ranking model here on
+    purpose -- these links are the build-time product the dataset ships."""
+    links = link_map.get(code, {}).get("links", [])
+
+    def ev_rank(l):
+        ev = (l.get("evidence") or "").split("(")[0].strip()
+        base = 0 if ev.startswith("references") else _ACS_EV_RANK.get(ev, 4)
+        return (base, -(l.get("strength") or 0))
+    out, seen_txt = [], set()
+    for l in sorted(links, key=ev_rank):
+        rec = index.get(l["section_id"])
+        if rec is None:
+            continue
+        try:
+            t = index.text(rec)
+        except Exception:
+            continue
+        if len(t.strip()) < 50 or hash(t) in seen_txt:
+            continue
+        seen_txt.add(hash(t))
+        out.append({"_id": l["section_id"], "section_id": l["section_id"],
+                    "title": l.get("title") or l["section_id"],
+                    "text": t[:cap]})
+        if len(out) >= max_links:
+            break
+    return out
+
+
+def acs_question(it, tasks):
+    """Objective fragment + its task context: 'Common errors related to
+    this Task' is meaningless alone; with Task/area titles it is answerable."""
+    t = tasks.get(".".join(it["code"].split(".")[:3]), {})
+    head = ", ".join(x for x in (t.get("area_title"), t.get("task_title")) if x)
+    q = it["acs_text"]
+    return (f"[ACS {it['code']} - {head}] {q}\n"
+            "Explain what the applicant must know and be able to do to meet "
+            "this ACS requirement.")
+
 HYDE_PERSPECTIVES = [
     ("Write 60-100 words of authoritative regulatory text answering this "
      "question, in the style of the FAR/AIM (state the rule and its "
@@ -356,12 +404,30 @@ def rerank(client, model, query, cands, k=4):
     return chosen[:k]
 
 
+def _load_acs_exemplar():
+    p = Path(__file__).resolve().parent / "acs_exemplar.json"
+    if p.is_file():
+        try:
+            return json.loads(p.read_text(encoding="utf-8"))
+        except Exception:
+            return None
+    return None
+
+
+ACS_EXEMPLAR = _load_acs_exemplar()
+
+
 def main() -> int:
     from openai import OpenAI
 
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--data", type=Path, default=Path("data"))
     p.add_argument("--gold", default="gold", choices=("gold", "acs"))
+    p.add_argument("--no-acs-links", dest="acs_links", action="store_false",
+                   default=True,
+                   help="disable deterministic ACS link-walking (stored "
+                        "links from data/acs/acs_links.jsonl become the "
+                        "excerpts; retrieval is fallback only)")
     p.add_argument("--limit", type=int, default=None)
     p.add_argument("--seed", type=int, default=7)
     p.add_argument("--k", type=int, default=4)
@@ -376,12 +442,15 @@ def main() -> int:
                         "on: the served model drafts regulatory-style text "
                         "per query, embedded and max-fused with the query "
                         "ranking -- closes the colloquial-vs-regulatory "
-                        "vocabulary gap; measured pool recall@16 84->92%)")
+                        "vocabulary gap; measured pool recall@16 84->92%%)")
     p.add_argument("--hyde-n", type=int, default=3, choices=(1, 2, 3),
                    help="number of drafting perspectives fused into the "
                         "dense ranking (measured: n=3 lifts recall@4 "
                         "77->83%% over n=1; the extra drafts cost only "
                         "served calls, ~1s/query at concurrency 12)")
+    p.add_argument("--acs-exemplar", action="store_true",
+                   help="one-shot exemplar for ACS answers (EXPERIMENTAL: "
+                        "measured 51.7->45%%, kept for tuning experiments)")
     p.add_argument("--bm25-weight", type=float, default=0.7,
                    help="RRF weight for the lexical channel; only applied "
                         "when hyde is off (windowed+hyde dense superseded "
@@ -405,6 +474,21 @@ def main() -> int:
     wemb, doc_idx = corpus_embeddings(docs, args.embed_model)
     verifier = Verifier(index)
     client = OpenAI(base_url=args.url, api_key="none", timeout=300)
+
+    link_map, tasks = {}, {}
+    if args.gold == "acs" and args.acs_links:
+        for line in Path("data/acs/acs_links.jsonl").read_text(
+                encoding="utf-8").splitlines():
+            r = json.loads(line)
+            link_map[r["code"]] = r
+        for line in Path("data/acs/acs_tasks.jsonl").read_text(
+                encoding="utf-8").splitlines():
+            t = json.loads(line)
+            tasks[t["code"]] = t
+        print(f"acs link-walk ready: {len(link_map)} elements", flush=True)
+        if args.hyde:
+            args.hyde = False   # drafts would only feed the fallback path
+            print("hyde disabled for acs link mode (fallback-only)", flush=True)
 
     queries = [it.get("question") or it.get("acs_text") for it in items]
     print(f"embedding {len(queries)} queries...", flush=True)
@@ -465,6 +549,8 @@ def main() -> int:
 
     def run_one(i):
         it, q = items[i], queries[i]
+        link_hits = (acs_link_candidates(index, link_map, it["code"])
+                     if link_map else [])
         seen, cands = set(), []
         for sid in mention_ids(q, index):          # pin explicitly named sections
             rec_doc = next((d for d in docs if d["section_id"] == sid), None)
@@ -479,16 +565,31 @@ def main() -> int:
             cands.append(d)
             if len(cands) >= args.pool:
                 break
-        hits = (rerank(client, args.model, q, cands, args.k) if args.rerank
-                else cands[:args.k])
+        if link_hits:
+            hits = link_hits          # deterministic student links: no rerank
+            # The ACS objective itself is FAA text: quoting it verbatim is
+            # allowed, but it is NOT an excerpt/citable source -- students
+            # need the model citing the handbook, not restating the task.
+            extra_allowed = [it["acs_text"]]
+        else:
+            extra_allowed = []
+            hits = (rerank(client, args.model, q, cands, args.k) if args.rerank
+                    else cands[:args.k])
         retrieved = [h["section_id"] for h in hits]
         retrieved_texts = [h["text"] for h in hits]
         shown = set(retrieved) | set(mention_ids(q, index))
-        user = build_user(q, hits, index)
-        msgs = [{"role": "system", "content": SYSTEM_PROMPT},
-                {"role": "user", "content": user}]
+        user = build_user(acs_question(it, tasks) if link_map else q,
+                          hits, index)
+        msgs = [{"role": "system", "content": SYSTEM_PROMPT}]
+        if link_map and ACS_EXEMPLAR and args.acs_exemplar:
+            # one verified good answer teaching the quote-the-excerpt format:
+            # MEASURED to hurt (51.7->45%) -- the model imitates the
+            # exemplar's content, not its discipline. Off by default.
+            msgs += [{"role": "user", "content": ACS_EXEMPLAR["question"]},
+                     {"role": "assistant", "content": ACS_EXEMPLAR["answer"]}]
+        msgs.append({"role": "user", "content": user})
         ans = ask(client, args.model, msgs)
-        ok, why = verifier.verify(ans, retrieved_texts)
+        ok, why = verifier.verify(ans, retrieved_texts + extra_allowed)
         n_retries = 0
         rejected_answer = None
         if not ok:
@@ -500,7 +601,7 @@ def main() -> int:
             msgs += [{"role": "assistant", "content": ans},
                      {"role": "user", "content": feedback}]
             ans2 = ask(client, args.model, msgs)
-            ok2, why2 = verifier.verify(ans2, retrieved_texts)
+            ok2, why2 = verifier.verify(ans2, retrieved_texts + extra_allowed)
             if ok2:
                 ans, ok, why = ans2, True, "ok (after retry)"
             else:

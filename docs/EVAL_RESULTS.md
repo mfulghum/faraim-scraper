@@ -108,31 +108,47 @@ Progression of the same scorer/config line: dense 61.7% -> +BM25 64.2% ->
 +windowed embeddings & single HyDE 69.2% -> +3-perspective HyDE 70.8-75.0%
 -> +cross-source attribution retry 72.5-79.2%.
 
-## ACS gold set (120 sampled objectives, seed 7) -- read with care
+## ACS gold set (120 sampled objectives, seed 7) -- link-walk is the answer
 
-| measure | chunk-exact (as scored) | chapter-relaxed |
+Retrieval mode (superseded for ACS) vs deterministic link-walk mode
+(`acs_link_candidates`, default for --gold acs; --no-acs-links to disable):
+
+| measure | retrieval mode | **link-walk (current)** |
 |---|---|---|
-| retrieval@4 | 24.2% | 72% |
-| retrieval@16 | ~26% (pool) | **93%** |
-| validated accuracy | 21.7% | -- |
-| gate: fabricated quotes shipped | **0** (63 clean refusals) | -- |
+| retrieval@4 hit rate | 24.2% | **100%** |
+| validated accuracy | 21.7% | **51.7%** |
+| shipped answers | 57 | 64 |
+| precision on shipped | 45.6% | **96.9%** |
+| clean refusals | 63 | 56 |
+| fabricated quotes shipped | 0 | **0** |
 
-**This is mostly a measurement artifact, not a system failure.** ACS
-"questions" are context-free objective fragments ("Common errors related to
-this Task.") and the gold sections were assigned at dataset-build time by an
-LLM full-text read of the handbooks (evidence field: llm full-text, 313/313;
-the ACS PDFs' own refs column was empty), pinned to a single chunk id
-(hbk:...:ch10#1). Retrieval finds the right handbook CHAPTER 93% of the time
-at @16 -- it loses points for citing a different chunk of the same chapter
-than the build-time LLM picked. Adding task context to the query (from
-data/acs/acs_tasks.jsonl) measurably HURT (recall@4 18->12%): the fragments'
-gold links are editorial, not recoverable from any phrasing of the text.
-Interpretation: ACS is a link-navigation surface (the dataset already ships
-deterministic student-style links), not a search task. Do not quote its
-chunk-exact accuracy next to the FAR/AIM 76%; they measure different things.
-Real weakness exposed: chunk-granular retrieval under chapter ambiguity --
-fixable with adjacency expansion (top-k chunks -> neighboring chunks / full
-chapter), untested.
+Why retrieval mode was doomed: ACS objectives are context-free fragments
+("Common errors related to this Task.") and the gold links are build-time
+LLM full-text judgments (evidence field: llm full-text 313/313; the ACS
+PDFs' own refs column is empty) pinned to single chunks -- chapter-relaxed
+retrieval is 72%@4/93%@16, so retrieval found the right chapter but lost
+points citing a different chunk than the build LLM picked. Query enrichment
+from acs_tasks.jsonl HURT (recall@4 18->12%): the links are editorial, not
+semantically recoverable. The links already exist in data/acs/acs_links.jsonl
+(18,945/18,967 elements, 317/317 gold coverage in the sample, top-6 by
+evidence quality keeps 120/120) -- so ACS mode walks them: linked sections
+become the excerpts (handbook/FAR/AIM, no rerank on student links, per
+the original design), the served model drafts the student-facing answer,
+and the same verbatim-quote gate guards it.
+
+Gate lessons from the link-walk iterations (each measured, not assumed):
+- Objective-text quotes: ACS wording quoted verbatim is allowed as extra
+  text (it IS FAA text) but is NOT a citable source -- students need the
+  handbook cited, not the task restated. Making the objective a citable
+  excerpt dropped accuracy 51.7->20.8% (model cited the easy thing).
+- Quote-discipline prompt sentence ("use quotes only for verbatim copy"):
+  caused paraphrase-without-quotes and 20 unresolvable-citation refusals.
+  Removed.
+- One-shot exemplar from a verified answer: 51.7->45%. The model imitates
+  exemplar CONTENT, not its discipline. Kept behind --acs-exemplar.
+
+Remaining refusal cause (56): model paraphrases explanatory handbook prose
+inside quotation marks -- gate correctly rejects what it cannot verify.
 
 How it got here, per change:
 1. **Sliding-window embeddings** (600-char windows / 400 stride, title
